@@ -1,0 +1,1 @@
+# unifi-github-allowlist
