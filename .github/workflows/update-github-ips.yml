@@ -1,0 +1,109 @@
+name: Update GitHub IP Allowlist
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: github-ip-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download and validate GitHub IP ranges
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p lists
+
+          curl --fail --silent --show-error \
+            --location --retry 3 \
+            --connect-timeout 15 --max-time 60 \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/meta \
+            -o github-meta.json
+
+          python3 - <<'PY'
+          import json
+          import ipaddress
+          from pathlib import Path
+
+          data = json.loads(
+              Path("github-meta.json").read_text()
+          )
+
+          categories = ("web", "api", "git", "packages")
+          ipv4 = set()
+          ipv6 = set()
+
+          for category in categories:
+              entries = data.get(category)
+
+              if not isinstance(entries, list) or not entries:
+                  raise ValueError(
+                      f"Missing or empty category: {category}"
+                  )
+
+              for entry in entries:
+                  network = ipaddress.ip_network(
+                      entry, strict=True
+                  )
+
+                  if network.version == 4:
+                      ipv4.add(network)
+                  else:
+                      ipv6.add(network)
+
+          if not ipv4 or not ipv6:
+              raise ValueError(
+                  "Missing IPv4 or IPv6 addresses"
+              )
+
+          def write_list(path, networks):
+              ordered = sorted(
+                  networks,
+                  key=lambda n: (
+                      int(n.network_address),
+                      n.prefixlen
+                  )
+              )
+              Path(path).write_text(
+                  "".join(f"{n}\n" for n in ordered)
+              )
+              print(f"{path}: {len(ordered)} ranges")
+
+          write_list("lists/github-ipv4.txt", ipv4)
+          write_list("lists/github-ipv6.txt", ipv6)
+          PY
+
+          rm github-meta.json
+
+      - name: Commit changes
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add lists/github-ipv4.txt lists/github-ipv6.txt
+
+          if git diff --cached --quiet; then
+            echo "No IP changes detected."
+            exit 0
+          fi
+
+          git commit -m "Update GitHub IP allowlists"
+          git push
